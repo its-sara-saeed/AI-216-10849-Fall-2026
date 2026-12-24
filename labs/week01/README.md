@@ -25,3 +25,20 @@ I learned how to use Git and GitHub to manage my project files. I also learned h
 
 ## Relevance to AI Engineering
 Git helps AI engineers track code changes, maintain project history, and collaborate with other developers. It also helps make AI projects reproducible.
+
+## AI Usage Log
+
+### Tool Used
+ChatGPT
+
+### What I Asked
+- Asked for beginner-friendly explanations of Git, GitHub, and Python.
+- Asked for step-by-step guidance to complete Lab 01.
+
+### What I Used From the Response
+- Used explanations to understand Git commands and the lab workflow.
+
+### What I Verified or Changed Myself
+- Ran Python scripts on my computer.
+- Executed Git commands and checked the results.
+- Created and uploaded my repository to GitHub.
