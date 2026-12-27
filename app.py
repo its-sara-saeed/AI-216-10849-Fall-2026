@@ -13,6 +13,12 @@ import streamlit as st
 import sqlite3
 import hashlib
 import secrets
+import os
+import smtplib
+import ssl
+import re
+from pathlib import Path
+from email.message import EmailMessage
 from datetime import datetime
 
 # AI library: it compares the words used in lost and found reports.
@@ -30,7 +36,9 @@ st.set_page_config(
     layout="wide"
 )
 
-DB_NAME = "smac_database.db"
+# Database is always stored beside app.py, not in a temporary working folder.
+PROJECT_DIR = Path(__file__).resolve().parent
+DB_NAME = str(PROJECT_DIR / "smac_database.db")
 
 # These lists give students common choices.
 # The student can also type a different item or colour.
@@ -103,6 +111,30 @@ def create_tables():
         )
     """)
 
+    # New tables are added safely without deleting old student data.
+    cursor.execute("ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''") if "email" not in [r[1] for r in cursor.execute("PRAGMA table_info(users)").fetchall()] else None
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            report_id INTEGER NOT NULL,
+            claimant_id INTEGER NOT NULL,
+            proof TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Pending',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(report_id) REFERENCES reports(id),
+            FOREIGN KEY(claimant_id) REFERENCES users(id)
+        )
+    """)
     connection.commit()
     connection.close()
 
@@ -159,7 +191,7 @@ def admin_exists():
     return result is not None
 
 
-def create_account(username, full_name, password, role):
+def create_account(username, full_name, password, role, email=""):
     """Create a new account. Duplicate usernames are not allowed."""
     connection = connect_database()
     cursor = connection.cursor()
@@ -167,11 +199,11 @@ def create_account(username, full_name, password, role):
     try:
         cursor.execute(
             """
-            INSERT INTO users (username, full_name, password_hash, role)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO users (username, full_name, password_hash, role, email)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (username.strip().lower(), full_name.strip(),
-             make_password_hash(password), role)
+             make_password_hash(password), role, email.strip())
         )
         connection.commit()
         return True, "Account created successfully."
@@ -187,7 +219,7 @@ def login_user(username, password):
     cursor = connection.cursor()
 
     cursor.execute(
-        "SELECT id, username, full_name, password_hash, role FROM users WHERE username = ?",
+        "SELECT id, username, full_name, password_hash, role, email FROM users WHERE username = ?",
         (username.strip().lower(),)
     )
     user = cursor.fetchone()
@@ -198,10 +230,103 @@ def login_user(username, password):
             "id": user[0],
             "username": user[1],
             "full_name": user[2],
-            "role": user[4]
+            "role": user[4],
+            "email": user[5] or ""
         }
 
     return None
+
+
+# ------------------------------------------------------------
+# PART 4B: NOTIFICATIONS, EMAIL AND CLAIM VERIFICATION
+# ------------------------------------------------------------
+
+def add_notification(user_id, message):
+    connection = connect_database()
+    connection.execute(
+        "INSERT INTO notifications (user_id, message, created_at) VALUES (?, ?, ?)",
+        (user_id, message, datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    connection.commit()
+    connection.close()
+
+
+def get_notifications(user_id):
+    connection = connect_database()
+    rows = connection.execute(
+        "SELECT id, message, created_at, is_read FROM notifications WHERE user_id=? ORDER BY id DESC",
+        (user_id,)
+    ).fetchall()
+    connection.close()
+    return rows
+
+
+def send_email_if_configured(user_email, subject, body):
+    """Send email only when SMTP settings are configured by the project owner."""
+    if not user_email:
+        return False
+    try:
+        smtp_host = st.secrets.get("SMTP_HOST", os.getenv("SMTP_HOST", ""))
+        smtp_port = int(st.secrets.get("SMTP_PORT", os.getenv("SMTP_PORT", "587")))
+        smtp_user = st.secrets.get("SMTP_USER", os.getenv("SMTP_USER", ""))
+        smtp_password = st.secrets.get("SMTP_PASSWORD", os.getenv("SMTP_PASSWORD", ""))
+        sender = st.secrets.get("SMTP_FROM", os.getenv("SMTP_FROM", smtp_user))
+        if not all([smtp_host, smtp_user, smtp_password, sender]):
+            return False
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = sender
+        message["To"] = user_email
+        message.set_content(body)
+        context = ssl.create_default_context()
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.starttls(context=context)
+            server.login(smtp_user, smtp_password)
+            server.send_message(message)
+        return True
+    except Exception:
+        return False
+
+
+def notify_user(user_id, message):
+    add_notification(user_id, message)
+    connection = connect_database()
+    row = connection.execute("SELECT email FROM users WHERE id=?", (user_id,)).fetchone()
+    connection.close()
+    if row and row[0]:
+        send_email_if_configured(row[0], "SMAC: Account update", message)
+
+
+def submit_claim(report_id, claimant_id, proof):
+    connection = connect_database()
+    connection.execute(
+        "INSERT INTO claims (report_id, claimant_id, proof, created_at) VALUES (?, ?, ?, ?)",
+        (report_id, claimant_id, proof.strip(), datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    connection.commit()
+    connection.close()
+    notify_user(claimant_id, "Your ownership claim was submitted and is waiting for Admin verification.")
+
+
+def get_claims():
+    connection = connect_database()
+    rows = connection.execute("""
+        SELECT claims.id, claims.report_id, claims.claimant_id, users.full_name,
+               reports.item_name, claims.proof, claims.status, claims.created_at
+        FROM claims JOIN users ON claims.claimant_id=users.id
+        JOIN reports ON claims.report_id=reports.id
+        ORDER BY claims.id DESC
+    """).fetchall()
+    connection.close()
+    return rows
+
+
+def review_claim(claim_id, claimant_id, new_status):
+    connection = connect_database()
+    connection.execute("UPDATE claims SET status=? WHERE id=?", (new_status, claim_id))
+    connection.commit()
+    connection.close()
+    notify_user(claimant_id, "Your SMAC ownership claim status is now: " + new_status + ".")
 
 
 # ------------------------------------------------------------
@@ -269,15 +394,15 @@ def get_reports(report_type=None, user_id=None):
 
 
 def update_report_status(report_id, new_status):
-    """Admin changes the report status."""
+    """Admin changes status and automatically notifies the report owner."""
     connection = connect_database()
     cursor = connection.cursor()
-    cursor.execute(
-        "UPDATE reports SET status = ? WHERE id = ?",
-        (new_status, report_id)
-    )
+    cursor.execute("UPDATE reports SET status = ? WHERE id = ?", (new_status, report_id))
+    owner = cursor.execute("SELECT user_id, item_name FROM reports WHERE id=?", (report_id,)).fetchone()
     connection.commit()
     connection.close()
+    if owner:
+        notify_user(owner[0], "Your report for '" + owner[1] + "' is now: " + new_status + ".")
 
 
 # ------------------------------------------------------------
@@ -289,18 +414,51 @@ def update_report_status(report_id, new_status):
 # A high score is a suggestion, NOT proof of ownership.
 # ------------------------------------------------------------
 
-def text_similarity(text_one, text_two):
-    """Return a similarity score from 0 to 100."""
-    if not text_one.strip() or not text_two.strip():
-        return 0
+def normalize_multilingual_text(text):
+    """Map common Urdu and Roman-Urdu words to shared English concepts.
+    This lightweight dictionary helps cross-language matching without image AI
+    or a large downloaded language model. Add more synonyms as needed.
+    """
+    synonym_groups = {
+        "black": ["black", "کالا", "کالے", "کالی", "سیاہ", "kala", "kaala", "siyah"],
+        "wallet": ["wallet", "purse", "بٹوا", "بٹوہ", "والٹ", "batwa", "butwa", "paisa rakhne wala"],
+        "bag": ["bag", "backpack", "بیگ", "تھیلا", "bagpack"],
+        "mobile": ["mobile", "phone", "موبائل", "فون", "cellphone"],
+        "keys": ["key", "keys", "چابی", "چابیاں", "chaabi", "chabi"],
+        "earphones": ["earphone", "earphones", "handsfree", "ہیڈفون", "ائیر فون", "hands free"],
+        "blue": ["blue", "نیلا", "نیلی", "neela", "nela"],
+        "red": ["red", "لال", "surkh"],
+        "white": ["white", "سفید", "safaid"],
+        "brown": ["brown", "بھورا", "بھوری", "bhoora"],
+        "green": ["green", "سبز", "ہرا", "hara", "sabz"],
+        "small": ["small", "little", "چھوٹا", "چھوٹی", "chota", "choti"],
+        "large": ["large", "big", "بڑا", "بڑی", "bara", "bari"],
+    }
+    normalized = str(text).lower()
+    for canonical, variants in synonym_groups.items():
+        for variant in variants:
+            normalized = normalized.replace(variant.lower(), " " + canonical + " ")
+    normalized = re.sub(r"[^a-z0-9\s]", " ", normalized)
+    return re.sub(r"\s+", " ", normalized).strip()
 
-    try:
-        vectorizer = TfidfVectorizer()
-        text_vectors = vectorizer.fit_transform([text_one, text_two])
-        score = cosine_similarity(text_vectors[0:1], text_vectors[1:2])[0][0]
-        return round(float(score) * 100, 1)
-    except ValueError:
+
+def text_similarity(text_one, text_two):
+    """Compare normalized words plus character patterns; return 0..100."""
+    if not str(text_one).strip() or not str(text_two).strip():
         return 0
+    one = normalize_multilingual_text(text_one)
+    two = normalize_multilingual_text(text_two)
+    try:
+        word_vectors = TfidfVectorizer(ngram_range=(1, 2), analyzer="word").fit_transform([one, two])
+        word_score = cosine_similarity(word_vectors[0:1], word_vectors[1:2])[0][0]
+    except ValueError:
+        word_score = 0
+    try:
+        char_vectors = TfidfVectorizer(ngram_range=(2, 5), analyzer="char_wb").fit_transform([one, two])
+        char_score = cosine_similarity(char_vectors[0:1], char_vectors[1:2])[0][0]
+    except ValueError:
+        char_score = 0
+    return round(float(max(word_score, char_score)) * 100, 1)
 
 
 def calculate_match(lost_report, found_report):
@@ -459,6 +617,7 @@ def show_account_page():
         st.subheader("Create a student account")
         with st.form("student_register_form"):
             full_name = st.text_input("Full name")
+            student_email = st.text_input("Email address (optional, for notifications)")
             new_username = st.text_input("Choose a username")
             new_password = st.text_input("Create your password", type="password")
             confirm_new_password = st.text_input("Confirm your password", type="password")
@@ -475,7 +634,7 @@ def show_account_page():
                     st.error("Passwords do not match.")
                 else:
                     success, message = create_account(
-                        new_username, full_name, new_password, "Student"
+                        new_username, full_name, new_password, "Student", student_email
                     )
                     if success:
                         st.success("Registration complete. You can now log in.")
@@ -597,6 +756,7 @@ def show_student_dashboard(user):
     """Main dashboard for a student account."""
     st.title("🎓 Student Dashboard")
     st.write("Welcome, **" + user["full_name"] + "**!")
+    st.caption("Unread notifications: " + str(sum(1 for n in get_notifications(user["id"]) if n[3] == 0)))
 
     page = st.sidebar.radio(
         "Student Menu",
@@ -605,7 +765,9 @@ def show_student_dashboard(user):
             "Report Lost Item",
             "Report Found Item",
             "Browse Reports",
-            "My Reports"
+            "My Reports",
+            "Notifications",
+            "Claim Found Item"
         ]
     )
 
@@ -634,6 +796,32 @@ def show_student_dashboard(user):
     elif page == "My Reports":
         show_my_reports(user)
 
+    elif page == "Notifications":
+        st.subheader("🔔 Your Notifications")
+        notices = get_notifications(user["id"])
+        if not notices:
+            st.info("No notifications yet.")
+        for notice in notices:
+            with st.container(border=True):
+                st.write(notice[1])
+                st.caption(notice[2])
+
+    elif page == "Claim Found Item":
+        st.subheader("🔐 Claim a Found Item")
+        found_items = [r for r in get_reports("FOUND") if r[11] != "Closed" and r[1] != user["id"]]
+        if not found_items:
+            st.info("There are no found-item reports available to claim.")
+        else:
+            options = {f"#{r[0]} — {r[4]} | {r[5]} | {r[6]} | {r[7]}": r for r in found_items}
+            chosen = st.selectbox("Choose the item you believe is yours", list(options.keys()))
+            proof = st.text_area("Private ownership evidence (Admin only)", placeholder="Describe a unique detail, mark, contents, or other proof only the real owner should know.")
+            if st.button("Submit Ownership Claim"):
+                if len(proof.strip()) < 12:
+                    st.error("Please provide enough private detail for Admin verification.")
+                else:
+                    submit_claim(options[chosen][0], user["id"], proof)
+                    st.success("Claim submitted. Admin will verify it before any handover.")
+
 
 # ------------------------------------------------------------
 # PART 10: ADMIN DASHBOARD
@@ -647,7 +835,7 @@ def show_admin_dashboard(user):
 
     menu = st.sidebar.radio(
         "Admin Menu",
-        ["Overview", "All Reports", "AI Possible Matches"]
+        ["Overview", "All Reports", "AI Possible Matches", "Ownership Claims"]
     )
 
     if menu == "Overview":
@@ -698,6 +886,26 @@ def show_admin_dashboard(user):
                         update_report_status(report[0], new_status)
                         st.success("Status updated.")
                         st.rerun()
+
+    elif menu == "Ownership Claims":
+        st.subheader("🔐 Ownership Claims — Admin Verification")
+        claims = get_claims()
+        if not claims:
+            st.info("No ownership claims have been submitted.")
+        for claim in claims:
+            with st.container(border=True):
+                st.write("**" + claim[4] + "** — Claim #" + str(claim[0]))
+                st.write("Claimant: " + claim[3] + " | Report ID: " + str(claim[1]))
+                st.warning("PRIVATE CLAIM EVIDENCE (Admin only): " + claim[5])
+                st.write("Current status: " + claim[6])
+                c1, c2 = st.columns(2)
+                if c1.button("Approve claim", key="approve_claim_" + str(claim[0])):
+                    review_claim(claim[0], claim[2], "Approved")
+                    st.success("Claim approved. Arrange handover only after checking student identity in person.")
+                    st.rerun()
+                if c2.button("Reject claim", key="reject_claim_" + str(claim[0])):
+                    review_claim(claim[0], claim[2], "Rejected")
+                    st.rerun()
 
     elif menu == "AI Possible Matches":
         st.subheader("🤖 AI Possible Matches")
